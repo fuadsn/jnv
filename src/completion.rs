@@ -37,15 +37,41 @@ pub struct SharedSuggestionStore(Arc<Mutex<SuggestionStore>>);
 impl SharedSuggestionStore {
     /// Collect suggestions that start with the given prefix
     pub async fn collect_matches(&self, prefix: &str) -> (Vec<String>, SuggestionLoadProgress) {
-        let store = self.0.lock().await;
-        let items = store
-            .paths
-            .iter()
-            .filter(|p| p.starts_with(prefix))
-            .cloned()
-            .collect::<Vec<_>>();
-        (items, store.progress.clone())
+        let (mut items, progress) = {
+            let store = self.0.lock().await;
+            let items = store
+                .paths
+                .iter()
+                .filter(|p| p.starts_with(prefix))
+                .cloned()
+                .collect::<Vec<_>>();
+            (items, store.progress.clone())
+        };
+        // Keep the existing lexicographic order within each depth.
+        items.sort_by_cached_key(|path| path_depth(path));
+        (items, progress)
     }
+}
+
+// Count object keys and array indexes without treating a quoted key's punctuation
+// as a path separator. The initial identity dot is not a component.
+fn path_depth(path: &str) -> usize {
+    let path = path.strip_prefix('.').unwrap_or(path);
+    let mut depth = usize::from(!path.is_empty() && !path.starts_with('['));
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in path.chars() {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && matches!(ch, '.' | '[') {
+            depth += 1;
+        }
+    }
+    depth
 }
 
 /// Spawn a background loader and return shared suggestion store with task handle.
@@ -309,4 +335,39 @@ pub fn start_completion_task(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn completions_prefer_shallower_paths() {
+        let (store, loader) = spawn_initialize(
+            r#"{"a":{"deep":1},"b":2,"c.d":3,"d":[{"deep":4}],"f.g.h":5}"#,
+            None,
+            2,
+        );
+        loader.await.unwrap();
+
+        let (items, progress) = store.collect_matches(".").await;
+        assert!(progress.is_complete);
+        assert_eq!(
+            items,
+            [
+                ".",
+                r#"."c.d""#,
+                r#"."f.g.h""#,
+                ".a",
+                ".b",
+                ".d",
+                ".a.deep",
+                ".d[0]",
+                ".d[0].deep"
+            ]
+        );
+
+        let (items, _) = store.collect_matches(".d").await;
+        assert_eq!(items, [".d", ".d[0]", ".d[0].deep"]);
+    }
 }
